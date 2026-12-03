@@ -15,3 +15,6 @@ def isolated_scraper(monkeypatch, tmp_path):
     monkeypatch.setattr(fetch, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(search, "MIN_INTERVAL", 0)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)  # never spend a real Tavily credit in tests
+    monkeypatch.delenv("SCRAPER_MEMORY_PATH", raising=False)  # a developer's .env must not switch memory on in tests
+    for name in ("LLM_BASE_URL", "LLM_MODEL", "LLM_TOKEN_PARAM"):  # nor point the LLM client at another provider
+        monkeypatch.delenv(name, raising=False)

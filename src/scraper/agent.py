@@ -14,6 +14,12 @@ round, MAX_FETCHES page downloads. The LLM only ever sees search snippets and
 short excerpts, never whole pages. If the LLM is unavailable (no key, 503,
 quota spent) the agent keeps going without it: the scene title becomes the
 query and search order becomes the ranking.
+
+Optional memory (``scraper.memory``): when a ``ScraperMemory`` is passed in, the agent
+also (a) starts from queries that found usable pages for this scene in earlier runs,
+(b) skips sites that have repeatedly failed, and (c) records what this run learned.
+Memory is advisory and fails open; without it, or while it is empty, the agent behaves
+exactly as before. The graph, its state, and the returned documents are unchanged.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from typing import TypedDict
 from urllib.parse import urldefrag, urlsplit
 
 from contracts import Scene, ScrapedDocument
+from scraper.memory import host_of, scene_key
 from scraper.search import SearchResult
 
 log = logging.getLogger(__name__)
@@ -35,6 +42,7 @@ QUERIES_PER_ROUND = 3
 PICKS_PER_ROUND = 6  # pages chosen for reading each round
 SNIPPET_CHARS = 200  # search snippet length the LLM sees
 EXCERPT_CHARS = 400  # page excerpt length the LLM sees when judging "enough"
+MIN_KEEP = 3  # never drop known-bad sites if fewer than this many results would be left
 RECURSION_LIMIT = 4 * MAX_ROUNDS + 4  # LangGraph's own step cap, a backstop under MAX_ROUNDS
 
 PLAN_PROMPT = (
@@ -73,16 +81,20 @@ class AgentState(TypedDict):
 class DiscoveryAgent:
     """Finds and fetches pages for one scene. ``searcher``/``fetcher``/``llm`` are injected for tests."""
 
-    def __init__(self, searcher, fetcher, llm=None):
+    def __init__(self, searcher, fetcher, llm=None, memory=None):
         self.searcher = searcher
         self.fetcher = fetcher
         self.llm = llm  # a models.llm_api.LumenClient, or None to run without the LLM
+        self.memory = memory  # a scraper.memory.ScraperMemory, or None to remember nothing
         self.scene = None
+        self._reset_run_notes()
 
     def run(self, scene: Scene) -> list[ScrapedDocument]:
         from langgraph.graph import END, START, StateGraph
 
         self.scene = scene
+        self._reset_run_notes()
+        self._recall()
         graph = StateGraph(AgentState)
         graph.add_node("plan", self.plan)
         graph.add_node("search", self.search)
@@ -100,6 +112,7 @@ class DiscoveryAgent:
             "seen_urls": [], "fetches": 0, "documents": [], "done": False,
         }
         final = graph.compile().invoke(start, config={"recursion_limit": RECURSION_LIMIT})
+        self._remember()
         log.info(
             "agent finished after %d round(s): %d page(s) fetched, %d usable",
             final["round"], final["fetches"], len(final["documents"]),
@@ -119,7 +132,7 @@ class DiscoveryAgent:
             queries = [q.strip() for q in raw if isinstance(q, str) and q.strip()]
         else:  # no LLM: search the title, then the title with the topic, then give up
             done = False
-            queries = [self.scene.title, f"{self.scene.title} {self.scene.topic_description}"[:200]]
+            queries = self._good_queries + [self.scene.title, f"{self.scene.title} {self.scene.topic_description}"[:200]]
         queries = [q for q in dict.fromkeys(queries) if q not in state["past_queries"]][:QUERIES_PER_ROUND]
         if done:
             log.info("planner: the pages found so far are enough")
@@ -138,16 +151,18 @@ class DiscoveryAgent:
         seen = set(state["seen_urls"])
         hits = []
         for query in state["queries"]:
+            self._query_yield.setdefault(query, 0)
             for hit in self.searcher.search(query):
                 hit.url = urldefrag(hit.url).url  # page.html#top and page.html are the same page
                 if hit.url not in seen:
                     seen.add(hit.url)
                     hits.append(hit)
+                    self._query_of.setdefault(hit.url, query)
         log.info("search: %d new result(s)", len(hits))
         return {"hits": hits}
 
     def select(self, state: AgentState):
-        hits = state["hits"]
+        hits = self._without_known_bad_sites(state["hits"])
         budget = min(PICKS_PER_ROUND, MAX_FETCHES - state["fetches"])
         if not hits or budget <= 0:
             return {"picks": []}
@@ -165,8 +180,13 @@ class DiscoveryAgent:
 
     def fetch(self, state: AgentState):
         documents = self.fetcher.fetch_all(state["picks"]) if state["picks"] else []
+        got = {document.url for document in documents}
+        self._fetch_notes.extend((url, url in got) for url in state["picks"])
         for document in documents:
             document.metadata.setdefault("discovered_via", "search")
+            query = self._query_of.get(document.url)
+            if query is not None:
+                self._query_yield[query] = self._query_yield.get(query, 0) + 1
         return {
             "documents": state["documents"] + documents,
             "fetches": state["fetches"] + len(state["picks"]),
@@ -189,6 +209,45 @@ class DiscoveryAgent:
             log.info("agent stopping: hit its round/page cap")
             return END
         return "plan"
+
+    # ── memory (optional, advisory, fails open) ──────────────────────────────
+
+    def _reset_run_notes(self):
+        self._good_queries = []  # remembered queries to start from
+        self._bad_hosts = set()  # sites that keep failing
+        self._fetch_notes = []  # (url, worked) for every page this run tried
+        self._query_of = {}  # url -> the query that first surfaced it
+        self._query_yield = {}  # query -> usable pages it led to
+
+    def _recall(self):
+        if self.memory is None:
+            return
+        try:
+            key = scene_key(self.scene)
+            self._good_queries = self.memory.good_queries(key)
+            self._bad_hosts = self.memory.bad_hosts()
+        except Exception as error:  # a broken memory must never change what the agent does
+            log.warning("memory unavailable (%s); running without it", error)
+            self._good_queries, self._bad_hosts = [], set()
+
+    def _remember(self):
+        if self.memory is None:
+            return
+        try:
+            self.memory.record_run(scene_key(self.scene), self._fetch_notes, self._query_yield)
+        except Exception as error:
+            log.warning("could not save what this run learned (%s)", error)
+
+    def _without_known_bad_sites(self, hits):
+        """Leave out sites that keep failing, unless that would leave too few results to choose from."""
+        if not self._bad_hosts:
+            return hits
+        kept = [hit for hit in hits if host_of(hit.url) not in self._bad_hosts]
+        if len(kept) < MIN_KEEP:
+            return hits
+        if len(kept) < len(hits):
+            log.info("skipping %d result(s) from sites that failed in earlier runs", len(hits) - len(kept))
+        return kept
 
     # ── LLM helpers ──────────────────────────────────────────────────────────
 
@@ -214,6 +273,8 @@ class DiscoveryAgent:
             f"Broadcast language: {self.scene.language}",
             f"Today's date: {date.today().isoformat()}",  # the model's own sense of 'now' is its training cutoff
         ]
+        if self._good_queries and not state["past_queries"]:
+            lines.append("Queries that found usable pages for this segment in earlier runs: " + "; ".join(self._good_queries))
         if state["past_queries"]:
             lines.append("Earlier queries: " + "; ".join(state["past_queries"]))
         if state["documents"]:

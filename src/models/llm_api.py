@@ -7,6 +7,11 @@ The key is read from the LUMEN_API_KEY environment variable only (a local .env
 file is loaded if present) — never pass or hard-code it. Error handling follows
 qc/simple/ner.py: wait and retry on rate limits, stop at once when the coin
 budget is spent, and turn other HTTP errors into a readable message.
+
+Another OpenAI-compatible provider (OpenAI itself, OpenRouter, a local Ollama, ...) can be used
+without editing this file: set LLM_BASE_URL, LLM_MODEL and, if the model wants it,
+LLM_TOKEN_PARAM=max_completion_tokens. The key still goes in LUMEN_API_KEY (the name is historical;
+it holds whichever provider's key you point at). With none of these set, nothing changes.
 """
 
 from __future__ import annotations
@@ -23,6 +28,10 @@ log = logging.getLogger(__name__)
 BASE_URL = "https://lumen.computes.illinois.edu/v1"
 MODEL = "deepseek-v4-flash"  # the one place the scraper's model name lives
 KEY_NAME = "LUMEN_API_KEY"  # the key is read from this environment variable only
+BASE_URL_ENV = "LLM_BASE_URL"  # optional: use another OpenAI-compatible provider instead of Lumen
+MODEL_ENV = "LLM_MODEL"  # optional: model name for that provider
+TOKEN_PARAM_ENV = "LLM_TOKEN_PARAM"  # optional: name of the output-limit parameter the model accepts
+TOKEN_PARAM = "max_tokens"  # newer OpenAI models want "max_completion_tokens" instead
 RATE_LIMIT_RETRIES = 3  # how many times to wait and retry after an HTTP 429
 DEFAULT_WAIT = 5  # seconds to wait if the server does not say how long
 TIMEOUT = 60  # seconds per request; the SDK default (10 minutes) would stall a whole scene
@@ -64,8 +73,10 @@ def parse_json(reply):
 class LumenClient:
     """A small chat client that also counts the tokens it spends."""
 
-    def __init__(self, model=MODEL):
-        self.model = model
+    def __init__(self, model=None):
+        self.model = model or MODEL
+        self._model_given = model is not None  # an explicit model beats LLM_MODEL
+        self.token_param = TOKEN_PARAM
         self.client = None
         self.calls = 0
         self.prompt_tokens = 0
@@ -85,15 +96,20 @@ class LumenClient:
                 pass
             if not os.environ.get(KEY_NAME):
                 raise RuntimeError(f"Set the {KEY_NAME} environment variable first.")
+            # Optional overrides are read here, after .env is loaded; an empty value means "not set".
+            if not self._model_given:
+                self.model = os.environ.get(MODEL_ENV) or MODEL
+            self.token_param = os.environ.get(TOKEN_PARAM_ENV) or TOKEN_PARAM
+            base_url = os.environ.get(BASE_URL_ENV) or BASE_URL
             # max_retries=0: our handle_error decides about retries, so a spent quota is never retried.
-            self.client = OpenAI(base_url=BASE_URL, api_key=os.environ[KEY_NAME], max_retries=0, timeout=TIMEOUT)
+            self.client = OpenAI(base_url=base_url, api_key=os.environ[KEY_NAME], max_retries=0, timeout=TIMEOUT)
         return self.client
 
     # Send one question to the LLM and return the text of its reply.
     def ask(self, system_prompt, user_text, max_tokens=None):
         client = self._get_client()
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}]
-        extra = {"max_tokens": max_tokens} if max_tokens else {}
+        extra = {self.token_param: max_tokens} if max_tokens else {}
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             try:
                 reply = client.chat.completions.create(model=self.model, messages=messages, **extra)
